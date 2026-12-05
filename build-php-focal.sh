@@ -4,7 +4,6 @@
 #
 # Builds Ondřej Surý's latest patched PHP 7.4 or PHP 5.6 source packages for
 # Ubuntu 20.04 (focal) inside an ubuntu:20.04 Docker container.
-# Replaces the earlier build-php56-focal.sh.
 #
 # Run on a separate build machine with Docker (amd64), NOT on the server.
 #
@@ -19,8 +18,12 @@
 #   REQUIRE_CVES="..."  CVE IDs the source changelog must mention.
 #                       Default: "CVE-2026-109618 CVE-2026-129496"
 #                       (PHP2Shell + the November 2026 release).
+#   SOURCE_BASES="..."  Space-separated pool base URLs (without /php<ver>/),
+#                       tried in order. Default: Sury first, then the
+#                       MPI-INF mirror. Used for both the listing and the
+#                       source download, so a 403 from Sury falls back.
 #   DSC_URL=...         Use this exact .dsc URL instead of auto-detecting.
-#   MIN_REV=N           Ignore Sury revisions below N (default 0).
+#   MIN_REV=N           Ignore source revisions below N (default 0).
 #   OUT_DIR=...         Output directory.
 #   JOBS=N              Parallel build jobs (default: number of CPUs).
 #   MIRROR=URL          Ubuntu mirror to use inside the container instead of
@@ -42,7 +45,7 @@ case "$PHP_VER" in
   *) die "Usage: $0 <7.4|5.6>" ;;
 esac
 
-POOL_URL="https://packages.sury.org/php/pool/main/p/php${PHP_VER}/"
+SOURCE_BASES="${SOURCE_BASES:-https://packages.sury.org/php/pool/main/p https://ftp.mpi-inf.mpg.de/mirrors/linux/mirror/deb.sury.org/repositories/php/pool/main/p}"
 REQUIRE_CVES="${REQUIRE_CVES:-CVE-2026-109618 CVE-2026-129496}"
 MIN_REV="${MIN_REV:-0}"
 OUT_DIR="${OUT_DIR:-$PWD/php${PHP_VER}-focal-debs}"
@@ -51,6 +54,7 @@ JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
 IMAGE="ubuntu:20.04"
 MIRROR="${MIRROR:-}"
 DOCKER_ARGS="${DOCKER_ARGS:-}"
+UA="php-focal-builds (+https://github.com/; directory listing, at most a few times a day)"
 
 # ---------------------------------------------------------------- checks
 command -v docker >/dev/null 2>&1 || die "Docker is not installed or not in PATH."
@@ -66,29 +70,41 @@ OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
 # ------------------------------------------------- find the newest .dsc
 if [[ -z "$DSC_URL" ]]; then
-  log "Looking for the newest php${PHP_VER} source in Sury's pool"
-  listing="$(curl -fsSL "$POOL_URL")" || die "Could not fetch $POOL_URL"
-
   ver_re="${PHP_VER//./\\.}"
-  dscs="$(printf '%s' "$listing" \
-          | sed 's/%2[Bb]/+/g; s/%7[Ee]/~/g' \
-          | grep -oE "php${ver_re}_[0-9.]+-[0-9]+[^\"<> ]*\.dsc" \
-          | sort -u || true)"
-  [[ -n "$dscs" ]] || die "No php${PHP_VER} .dsc files found. Set DSC_URL manually."
+  for base in $SOURCE_BASES; do
+    pool="${base%/}/php${PHP_VER}/"
+    log "Looking for the newest php${PHP_VER} source at $pool"
+    code=0
+    listing="$(curl -fsSL -A "$UA" --retry 2 --retry-delay 5 --max-time 60 "$pool")" || code=$?
+    if [[ $code -ne 0 ]]; then
+      warn "Source unavailable (curl exit $code), trying the next one."
+      continue
+    fi
 
-  # Highest revision wins; prefer an Ubuntu 22.04 build of that revision.
-  best="$(printf '%s\n' "$dscs" | awk -v min="$MIN_REV" '
-    {
-      if (!match($0, /_[0-9.]+-[0-9]+/)) next
-      s = substr($0, RSTART, RLENGTH); sub(/^.*-/, "", s); rev = s + 0
-      if (rev < min) next
-      pref = ($0 ~ /ubuntu22\.04/) ? 3 : (($0 ~ /ubuntu/) ? 2 : (($0 ~ /deb11|debian11/) ? 1 : 0))
-      score = rev * 10 + pref
-      if (score > best) { best = score; name = $0 }
-    }
-    END { print name }')"
-  [[ -n "$best" ]] || die "No suitable php${PHP_VER} source found."
-  DSC_URL="${POOL_URL}${best}"
+    best="$(printf '%s' "$listing" \
+            | sed 's/%2[Bb]/+/g; s/%7[Ee]/~/g' \
+            | grep -oE "php${ver_re}_[0-9.]+-[0-9]+[^\"<> ]*\.dsc" \
+            | sort -u \
+            | awk -v min="$MIN_REV" '
+      {
+        if (!match($0, /_[0-9.]+-[0-9]+/)) next
+        s = substr($0, RSTART, RLENGTH); sub(/^.*-/, "", s); rev = s + 0
+        if (rev < min) next
+        pref = ($0 ~ /ubuntu22\.04/) ? 3 : (($0 ~ /ubuntu/) ? 2 : (($0 ~ /deb11|debian11/) ? 1 : 0))
+        score = rev * 10 + pref
+        if (score > best) { best = score; name = $0 }
+      }
+      END { print name }' || true)"
+
+    if [[ -z "$best" ]]; then
+      warn "No suitable php${PHP_VER} .dsc found there, trying the next source."
+      continue
+    fi
+    DSC_URL="${pool}${best}"
+    break
+  done
+  [[ -n "$DSC_URL" ]] || die "No source for php${PHP_VER} could be reached. Tried: $SOURCE_BASES
+If Sury answers 403, your IP is probably rate-limited; wait a day or set SOURCE_BASES / DSC_URL."
 fi
 
 log "PHP version:  $PHP_VER"
@@ -104,6 +120,8 @@ docker run --rm -i \
   $DOCKER_ARGS \
   -e MIRROR="$MIRROR" \
   -e DSC_URL="$DSC_URL" \
+  -e SOURCE_BASES="$SOURCE_BASES" \
+  -e PHP_VER="$PHP_VER" \
   -e REQUIRE_CVES="$REQUIRE_CVES" \
   -e JOBS="$JOBS" \
   -e HOST_UID="$(id -u)" \
@@ -149,7 +167,23 @@ echo "debhelper: $(dpkg-query -W -f='${Version}' debhelper)"
 mkdir -p /build && cd /build
 
 step "Downloading source package"
-dget -u -d "$DSC_URL"
+# Try the chosen URL first, then the same file name from each other source,
+# so a 403 from one host (e.g. Sury rate-limiting) falls back to a mirror.
+dsc_name="${DSC_URL##*/}"
+urls="$DSC_URL"
+for base in $SOURCE_BASES; do
+  u="${base%/}/php${PHP_VER}/${dsc_name}"
+  [ "$u" = "$DSC_URL" ] || urls="$urls $u"
+done
+got=""
+for u in $urls; do
+  echo "Trying $u"
+  rm -f /build/php*.dsc /build/php*.tar.* 2>/dev/null || true
+  if dget -u -d "$u"; then got="$u"; break; fi
+  echo "Download failed from $u" >&2
+done
+[ -n "$got" ] || { echo "ERROR: could not download $dsc_name from any source." >&2; exit 5; }
+echo "Downloaded from: $got"
 DSC_FILE="$(ls -1 php*.dsc | head -n1)"
 
 step "Extracting $DSC_FILE"

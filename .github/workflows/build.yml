@@ -34,6 +34,7 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
+      max-parallel: 1   # one job at a time keeps requests to Sury minimal
       matrix:
         php: ["7.4", "5.6"]
 
@@ -41,6 +42,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PHP_VER: ${{ matrix.php }}
       FORCE: ${{ inputs.force || 'false' }}
+      # Optional override: Settings -> Secrets and variables -> Actions ->
+      # Variables -> SOURCE_BASES (space-separated pool base URLs).
+      # Empty means the scripts' default: Sury first, then the MPI-INF mirror.
+      SOURCE_BASES: ${{ vars.SOURCE_BASES }}
 
     steps:
       - name: Check whether this version was selected
@@ -58,10 +63,11 @@ jobs:
         if: steps.sel.outputs.run == 'true'
         uses: actions/checkout@v4
 
-      - name: Find newest Sury source
+      - name: Find newest source
         if: steps.sel.outputs.run == 'true'
         id: src
         run: |
+          [ -n "$SOURCE_BASES" ] || unset SOURCE_BASES
           chmod +x build-php-focal.sh scripts/latest-sury-dsc.sh
           out="$(./scripts/latest-sury-dsc.sh "$PHP_VER")"
           rev="${out%% *}"
@@ -73,6 +79,10 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Newest source: revision $rev"
           echo "  $url"
+          case "$url" in
+            https://packages.sury.org/*) ;;
+            *) echo "::notice::Sury was unreachable from this runner; using mirror $url" ;;
+          esac
           if gh release view "$tag" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "::notice::Release $tag already exists; nothing to do."
@@ -87,6 +97,7 @@ jobs:
           DSC_URL: ${{ steps.src.outputs.url }}
           REQUIRE_CVES_INPUT: ${{ inputs.require_cves }}
         run: |
+          [ -n "$SOURCE_BASES" ] || unset SOURCE_BASES
           if [ -n "$REQUIRE_CVES_INPUT" ]; then export REQUIRE_CVES="$REQUIRE_CVES_INPUT"; fi
           set +e
           ./build-php-focal.sh "$PHP_VER"
@@ -94,7 +105,7 @@ jobs:
           set -e
           echo "code=$code" >> "$GITHUB_OUTPUT"
           if [ "$code" -eq 3 ]; then
-            echo "::notice::Sury's newest php${PHP_VER} source (revision ${{ steps.src.outputs.rev }}) does not mention the required CVE fixes yet. Nothing was released."
+            echo "::notice::The newest php${PHP_VER} source (revision ${{ steps.src.outputs.rev }}) does not mention the required CVE fixes yet. Nothing was released."
             exit 0
           fi
           exit "$code"
@@ -126,6 +137,7 @@ jobs:
             exit 1
           fi
           pkgver="$(dpkg-deb -f "$common" Version)"
+          downloaded_from="$(sed -n 's/^Downloaded from: //p' "$dir/build.log" | tail -n1)"
 
           # Ship the installer inside the bundle and cover it with the checksums.
           cp install-php-debs.sh "$dir/"
@@ -140,12 +152,12 @@ jobs:
             echo "Unofficial rebuild of Ondřej Surý's \`php${PHP_VER}\` source for **Ubuntu 20.04 (focal), amd64**."
             echo
             echo "- Package version: \`$pkgver\`"
-            echo "- Source: $SRC_URL"
+            echo "- Source: ${downloaded_from:-$SRC_URL}"
             echo "- Built by: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             echo
             echo "Install on the server:"
             echo '```'
-            echo "curl -sL https://raw.githubusercontent.com/SubhashBose/PHP-debs-Ubuntu20.04-focal/main/install-from-release.sh | sudo TAG=${TAG} bash -s -- ${PHP_VER}"
+            echo "sudo ./install-from-release.sh ${PHP_VER}"
             echo '```'
             echo
             echo "Top of the source changelog:"
@@ -163,10 +175,3 @@ jobs:
             "$asset" "$asset.sha256" "$dir/build.log" \
             --title "PHP ${PHP_VER} for Ubuntu 20.04 (${pkgver})" \
             --notes-file release-notes.md
-
-      - name: Repo Keepalive
-        env:
-          DAYS_ELAPSED: 55
-          USE_API: true
-          GH_TOKEN: ${{ github.token }}
-        run: curl -sL action-keepalive.bos.li | bash
